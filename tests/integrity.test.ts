@@ -1,0 +1,32 @@
+import test from "node:test";
+import { strict as assert } from "node:assert";
+import { actors,campaign,north,end } from "../src/operations/example.js";
+import { verifyBook } from "../src/operations/verify.js";
+import { scenario } from "./setup.js";
+
+test("审计可以区分名录凭单、现场指纹及封存引用被改变",t=>{
+  const s=scenario();
+  t.after(()=>s.db.close());
+  s.basicReturns();
+  s.review("vote1","r1","accept");
+  s.review("vote2","r2","accept");
+  s.clock(end);
+  s.act("district.close",actors.desk,{id:"seal-north",district:north});
+  const snapshot=s.db.read().state;
+  assert.deepEqual(verifyBook(snapshot),[]);
+  const frame=structuredClone(snapshot);
+  frame.directory.campaigns[campaign]!.targets.house!.locator="另一处登记地址";
+  const frameProblems=verifyBook(frame);
+  assert.ok(frameProblems.some(x=>x.code==="FRAME_HASH" && x.subject===campaign));
+  assert.ok(frameProblems.some(x=>x.code==="INTAKE_HASH" && x.subject==="i-north"));
+  const report=structuredClone(snapshot);
+  report.records.entries.r1!.answers.areaSqm=999;
+  assert.ok(verifyBook(report).some(x=>x.code==="RETURN_HASH" && x.subject==="r1"));
+  const closed=structuredClone(snapshot);
+  closed.publications.closures["seal-north"]!.coverage[0]!.decision="missing-finding";
+  const closureProblems=verifyBook(closed);
+  assert.ok(closureProblems.some(x=>x.code==="CLOSURE_HASH" && x.subject==="seal-north"));
+  assert.ok(closureProblems.some(x=>x.code==="CLOSURE_LINK" && x.subject==="seal-north"));
+  assert.equal(s.db.read().state.records.entries.r1!.answers.areaSqm,200);
+  assert.deepEqual(verifyBook(s.db.read().state),[]);
+});

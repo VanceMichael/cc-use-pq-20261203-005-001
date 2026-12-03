@@ -1,0 +1,74 @@
+import test from "node:test";
+import { strict as assert } from "node:assert";
+import { digest } from "../src/core/values.js";
+import { actors,campaign,end,north,origin,south } from "../src/operations/example.js";
+import { exportRelease,provenance,compareExports } from "../src/release/export.js";
+import { compareRelease } from "../src/release/publication.js";
+import { verifyBook } from "../src/operations/verify.js";
+import { monitoring } from "../src/operations/monitor.js";
+import { scenario } from "./setup.js";
+import type { Release } from "../src/release/publication.js";
+
+const {desk,northField,reviewer,publisher}=actors;
+
+test("只在覆盖完成后封存，导出正确区分零值与没有观测",t=>{
+  const s=scenario();
+  t.after(()=>s.db.close());
+  s.basicReturns();
+  s.review("vote1","r1","accept");
+  s.review("vote2","r2","accept");
+  assert.throws(()=>s.act("district.close",desk,{id:"early",district:north}),{code:"CLOSE_EARLY"});
+  s.clock(end);
+  assert.throws(()=>s.act("district.close",desk,{id:"closed-s",district:south}),{code:"COVERAGE_OPEN"});
+  s.act("district.close",desk,{id:"closed-n",district:north});
+  assert.throws(()=>s.act("release.publish",publisher,{id:"p",label:"发布件"}),{code:"MISSING"});
+  s.review("vote3","r3","accept");
+  s.act("district.close",desk,{id:"closed-s",district:south});
+  const p=s.act<Release>("release.publish",publisher,{id:"p",label:"发布件"}).value;
+  const state=s.db.read().state;
+  const c=state.directory.campaigns.pilot!;
+  const exported=exportRelease(state.publications,c,p.id,publisher);
+  const row=exported.csv.split("\r\n").find(x=>x.startsWith("kind,household,"));
+  assert.equal(row,"kind,household,1,1,0,0,0,200,1,0,1,,");
+  const region=exported.csv.split("\r\n").find(x=>x.startsWith("district,south,"));
+  assert.equal(region,"district,south,1,1,0,0,0,1,1,,,1,1");
+  assert.equal(p.totals.sums.areaSqm,902);
+  assert.equal(p.totals.sums.headCount,0);
+  assert.equal(p.totals.observed.headCount,1);
+  assert.deepEqual(compareExports(exported,exportRelease(state.publications,c,p.id,publisher)),
+    {sameRelease:true,identical:true});
+  const detail=provenance(state.publications,c,p.id,north,{...reviewer,districts:[north]});
+  assert.equal(detail.coverage[0]?.submission,"r1");
+  assert.equal(detail.coverage[0]?.returnHash,state.records.entries.r1?.hash);
+  assert.throws(()=>exportRelease(state.publications,c,p.id,{...publisher,districts:[north]}),{code:"DISTRICT"});
+  assert.deepEqual(verifyBook(state),[]);
+  state.publications.closures["closed-n"]!.coverage[0]!.answers.areaSqm=4;
+  assert.deepEqual(compareRelease(state.publications,p).corrupt,[north]);
+  assert.throws(()=>exportRelease(state.publications,c,p.id,publisher),{code:"RELEASE_HASH"});
+});
+
+test("现场异常有接手时限，逾期可换人，未结前阻止已审核地区封存",t=>{
+  const s=scenario();
+  t.after(()=>s.db.close());
+  s.basicReturns();
+  s.review("first","r1","accept");
+  s.review("second","r2","accept");
+  const second={...desk,id:"next-desk"};
+  s.act("incident.open",desk,{id:"loc",target:"house",kind:"location",note:"需要复核位置"});
+  s.act("incident.claim",desk,{id:"loc",deadline:origin+100});
+  assert.throws(()=>s.act("incident.claim",second,{id:"loc",deadline:origin+200}),{code:"INCIDENT_OWNED"});
+  assert.throws(()=>s.act("incident.resolve",desk,{id:"loc",resolution:"visited",note:"到现场"}),{code:"INCIDENT_PROOF"});
+  s.act("incident.note",northField,{id:"loc",note:"补充现场位置",hashes:[digest("定位材料")]});
+  s.clock(end);
+  assert.equal(monitoring(s.db,campaign,north,desk).pending.length,1);
+  assert.throws(()=>s.act("district.close",desk,{id:"seal",district:north}),{code:"OPEN_INCIDENT"});
+  s.act("incident.claim",second,{id:"loc",deadline:end+100});
+  assert.throws(()=>s.act("incident.resolve",desk,{id:"loc",resolution:"visited",note:"此前已回复"}),{code:"INCIDENT_OWNER"});
+  s.act("incident.resolve",second,{id:"loc",resolution:"visited",note:"确认位置"});
+  s.act("district.close",desk,{id:"seal",district:north});
+  const seal=s.db.read().state.publications.closures.seal!;
+  assert.equal(seal.incidents[0]?.id,"loc");
+  assert.equal(seal.incidents[0]?.stamp?.who,"next-desk");
+  assert.throws(()=>s.act("incident.open",desk,{id:"again",target:"house",kind:"contact",note:"再次提出"}),{code:"DISTRICT_CLOSED"});
+  assert.equal(s.db.read().state.incidents.items.again,undefined);
+});
