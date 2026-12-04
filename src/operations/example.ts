@@ -10,6 +10,8 @@ export const south="south";
 export const campaign="pilot";
 export const actors={
   desk:{id:"desk1",role:"coordinator",districts:[north,south]},
+  northDesk:{id:"desk-n",role:"coordinator",districts:[north]},
+  southDesk:{id:"desk-s",role:"coordinator",districts:[south]},
   northField:{id:"runner1",role:"enumerator",districts:[north]},
   southField:{id:"runner2",role:"enumerator",districts:[south]},
   reviewer:{id:"checker",role:"reviewer",districts:[north,south]},

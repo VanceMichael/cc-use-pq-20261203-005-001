@@ -4,6 +4,8 @@ import { registryWindow, targetAt } from "../frame/directory.js";
 import type { Campaign } from "../frame/directory.js";
 import { effectiveForm, formAt, validateAnswers } from "../forms/schema.js";
 import type { Answers, Forms } from "../forms/schema.js";
+import { handedHandoverFor } from "../frame/handover.js";
+import type { Handovers } from "../frame/handover.js";
 import { packetFor, workAt } from "./roster.js";
 import type { Assignment, Roster } from "./roster.js";
 
@@ -12,6 +14,7 @@ export type ReturnStatus = "pending" | "accepted" | "returned" | "withdrawn";
 export interface FieldReturn {
   id: string;
   campaign: string;
+  /** 受理该回执的授权区域（取自工作包所属班次）；交接晚到的旧访仍记原区。 */
   district: string;
   target: string;
   assignment: string;
@@ -25,6 +28,8 @@ export interface FieldReturn {
   reason?: string;
   answers: Answers;
   replaces?: string;
+  /** 该回执所属的归属更正交接（跨区候选来源据此区分授权阶段）。 */
+  handover?: string;
   status: ReturnStatus;
   hash: string;
 }
@@ -53,10 +58,36 @@ export function targetReturns(records: Returns, campaign: string, target: string
     .sort((a,b) => a.received.when - b.received.when || a.id.localeCompare(b.id));
 }
 
-function transition(records: Returns, campaign: Campaign, assignment: Assignment, raw: unknown): string | undefined {
+function returnEraKey(row: Pick<FieldReturn, "handover" | "district">): string {
+  return row.handover ? "ho:" + row.handover + ":" + row.district : "plain:" + row.district;
+}
+
+/**
+ * 回执所属的授权阶段：交接转出派工上的访问属于原区阶段（以交接单标识），
+ * 交接后新派工属于接管区阶段。两个阶段的可信回执可以并存，由审核员选定，
+ * 同一阶段内仍只允许一份待审/生效回执。
+ */
+function incomingEra(
+  assignment: Assignment, campaign: Campaign, handovers: Handovers, targetId: string,
+): { key: string; handover?: string } {
+  if (assignment.transferred) {
+    return {
+      key: "ho:" + assignment.transferred.handover + ":" + assignment.district,
+      handover: assignment.transferred.handover,
+    };
+  }
+  const handover = handedHandoverFor(handovers, campaign.id, targetId);
+  if (handover) {
+    return { key: "ho:" + handover.id + ":" + assignment.district, handover: handover.id };
+  }
+  return { key: "plain:" + assignment.district };
+}
+
+function transition(records: Returns, campaign: Campaign, assignment: Assignment, raw: unknown, eraKey: string): string | undefined {
   const existing = targetReturns(records, campaign.id, assignment.target);
-  need(!existing.some(entry => entry.status === "pending" || entry.status === "accepted"),
-    "RETURN_ACTIVE", "该对象已有待审核或生效的现场回执");
+  need(!existing.some(entry => (entry.status === "pending" || entry.status === "accepted") &&
+    returnEraKey(entry) === eraKey),
+  "RETURN_ACTIVE", "该对象在同一归属阶段已有待审核或生效的现场回执");
   if (raw === undefined) {
     need(!existing.some(item => item.status === "returned" && item.assignment === assignment.id),
       "REPLACEMENT_REQUIRED", "复访须明确关联被退回的回执");
@@ -70,7 +101,7 @@ function transition(records: Returns, campaign: Campaign, assignment: Assignment
 }
 
 export function ingest(
-  records: Returns, roster: Roster, forms: Forms, campaign: Campaign,
+  records: Returns, roster: Roster, forms: Forms, handovers: Handovers, campaign: Campaign,
   raw: unknown, actor: Actor, mark: Mark,
 ): Delivery {
   const body = object(raw, "上传包");
@@ -92,12 +123,13 @@ export function ingest(
     const grace = 2 * 24 * 60 * 60 * 1000;
     need(mark.when < campaign.closes + grace, "UPLOAD_EXPIRED", "离线上传宽限已经结束");
     const assignment = workAt(roster, campaign, packet, target.id, observed);
+    const era = incomingEra(assignment, campaign, handovers, target.id);
     const effective = effectiveForm(forms, campaign, observed);
     need(effective.id === form.id, "FORM_STALE", "现场采集时间对应的表已变化，应重新领取");
     const outcome = enumeration(row.outcome, outcomes, "访问结果");
     const evidence = list(row.evidence, "现场凭证", x => sha(x, "凭证摘要"), 1, 12);
     unique(evidence, "现场凭证");
-    const replaces = transition(records, campaign, assignment, row.replaces);
+    const replaces = transition(records, campaign, assignment, row.replaces, era.key);
     if (replaces) {
       need(observed >= present(records.entries[replaces], "原回执").observed,
         "REPLACEMENT_TIME", "复访不能早于此前采集");
@@ -110,9 +142,9 @@ export function ingest(
     }
     number(evidence.length, "凭证数", 1, 12);
     const terms = {
-      id: resultId, campaign: campaign.id, district: target.district, target: target.id,
+      id: resultId, campaign: campaign.id, district: packet.district, target: target.id,
       assignment: assignment.id, packet: packet.id, schema: form.id, agent: actor.id,
-      observed, received: mark, outcome, reason, answers, evidence, replaces,
+      observed, received: mark, outcome, reason, answers, evidence, replaces, handover: era.handover,
     };
     updates.push({...terms, status:"pending", hash:digest(terms)});
   }

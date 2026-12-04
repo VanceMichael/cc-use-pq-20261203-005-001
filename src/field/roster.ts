@@ -2,6 +2,8 @@ import { code, digest, inDistrict, list, need, number, object, permission, prese
 import type { Actor, Mark } from "../core/values.js";
 import { frameReady, targetAt } from "../frame/directory.js";
 import type { Campaign } from "../frame/directory.js";
+import { currentOwnership } from "../frame/handover.js";
+import type { Handovers, Handover } from "../frame/handover.js";
 
 export interface Shift {
   id: string;
@@ -23,6 +25,12 @@ export interface Assignment {
   assigned: Mark;
   withdrawn?: { reason: string; mark: Mark };
   completed?: Mark;
+  /**
+   * 归属更正交接成立后，原区派工被标记为“已随交接转出”。
+   * 记录保留可追溯；它不再是当前有效派工，但切换时刻之前的晚到访问
+   * 仍按当时授权受理（见 workAt）。
+   */
+  transferred?: { handover: string; toDistrict: string; mark: Mark };
 }
 export interface Packet {
   id: string;
@@ -72,24 +80,38 @@ export function shiftAt(roster: Roster, id: unknown, campaign: Campaign): Shift 
 
 export function liveAssignment(roster: Roster, campaign: string, target: string): Assignment | undefined {
   return Object.values(roster.assignments).find(item =>
-    item.campaign === campaign && item.target === target && !item.withdrawn);
+    item.campaign === campaign && item.target === target && !item.withdrawn && !item.transferred);
 }
 export function shiftLoad(roster: Roster, shift: string): Assignment[] {
   return Object.values(roster.assignments).filter(item => item.shift === shift && !item.withdrawn);
 }
-export function assign(roster: Roster, campaign: Campaign, raw: unknown, actor: Actor, mark: Mark): Assignment {
+/** 交接成立时把原归属区针对该对象的在途派工标记为转出，记录与派工历史均保留。 */
+export function transferAssignments(roster: Roster, handover: Handover, stamp: Mark): Assignment[] {
+  const touched: Assignment[] = [];
+  for (const task of Object.values(roster.assignments)) {
+    if (task.campaign === handover.campaign && task.target === handover.target &&
+      task.district === handover.fromDistrict && !task.withdrawn && !task.transferred) {
+      task.transferred = { handover: handover.id, toDistrict: handover.toDistrict, mark: stamp };
+      touched.push(task);
+    }
+  }
+  return touched;
+}
+export function assign(roster: Roster, campaign: Campaign, handovers: Handovers, raw: unknown, actor: Actor, mark: Mark): Assignment {
   permission(actor, "coordinator");
   frameReady(campaign);
   const input = object(raw, "派工");
   const id = code(input.id);
   need(!roster.assignments[id], "ASSIGN_EXISTS", "派工编号已经使用");
   const target = targetAt(campaign, input.target);
-  inDistrict(actor, target.district);
+  const ownership = currentOwnership(handovers, campaign, target.id);
+  inDistrict(actor, ownership.district);
   const shift = shiftAt(roster, input.shift, campaign);
-  need(shift.district === target.district && mark.when < shift.end, "ASSIGN_WINDOW", "班次不覆盖对象的区域或登记时间");
+  need(shift.district === ownership.district && mark.when < shift.end,
+    "ASSIGN_WINDOW", "班次不覆盖对象的当前归属区域或登记时间");
   need(!liveAssignment(roster, campaign.id, target.id), "ALREADY_ASSIGNED", "该对象已有有效派工");
   need(shiftLoad(roster, shift.id).length < shift.capacity, "SHIFT_FULL", "班次名额已满");
-  const assignment: Assignment = { id, campaign: campaign.id, district: target.district,
+  const assignment: Assignment = { id, campaign: campaign.id, district: ownership.district,
     target: target.id, worker: shift.worker, shift: shift.id, assigned: mark };
   roster.assignments[id] = assignment;
   return assignment;
@@ -145,6 +167,12 @@ export function workAt(roster: Roster, campaign: Campaign, packet: Packet, targe
   const assignment = assignmentAt(roster, campaign, row.assignment);
   const shift = shiftAt(roster, assignment.shift, campaign);
   need(!assignment.withdrawn && !assignment.completed, "ASSIGN_CLOSED", "原派工已撤回或结束");
+  if (assignment.transferred) {
+    // 交接切换时刻是授权分界：切换前完成的访问晚到仍按原区授权受理，
+    // 切换后的访问不得再走原区旧包。
+    need(observed < assignment.transferred.mark.when,
+      "HANDOVER_AFTER_SWITCH", "归属切换后的访问不能再使用原区旧包受理");
+  }
   need(observed >= Math.max(shift.start, packet.issued.when, assignment.assigned.when) && observed < shift.end,
     "OBSERVATION_TIME", "采集时间未落在领取后的有效班次");
   return assignment;

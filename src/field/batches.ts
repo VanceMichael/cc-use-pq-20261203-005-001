@@ -41,7 +41,7 @@ function calculate(state:Book,actor:Actor,data:Record<string,unknown>,at:number)
     const shift=shiftAt(isolated,item.shift,campaign);
     need(shift.district===district,"BATCH_SCOPE","所选班次不属于当前区域",400);
     try {
-      assign(isolated,campaign,item,actor,mark(actor,at));
+      assign(isolated,campaign,state.handovers,item,actor,mark(actor,at));
       return {index,target:item.target,shift:item.shift,available:true};
     } catch (error) {
       if (!(error instanceof CensusError)) {
@@ -66,7 +66,7 @@ export function applyBatch(state:Book,actor:Actor,data:Record<string,unknown>,at
   need(!conflict,"BATCH_UNAVAILABLE",conflict?.message??"批量派工不成立");
   const id=code(data.id,"派工批号");
   need(!state.roster.batches[id],"BATCH_EXISTS","派工批号已使用");
-  const assignments=items.map(item=>assign(state.roster,campaign,item,actor,mark(actor,at)).id);
+  const assignments=items.map(item=>assign(state.roster,campaign,state.handovers,item,actor,mark(actor,at)).id);
   state.roster.batches[id]={id,campaign:campaign.id,district,hash,assignments,stamp:mark(actor,at)};
   return {value:state.roster.batches[id],event:{campaign:campaign.id,district,subject:id}};
 }

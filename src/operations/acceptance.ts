@@ -6,6 +6,7 @@ import { digest } from "../core/values.js";
 import { BookStore } from "../store/book.js";
 import { serve } from "../http/server.js";
 import { verifyBook } from "./verify.js";
+import { handoverAcceptance } from "./handover_acceptance.js";
 import {
   actors, campaign, collected, demoCampaign, end, exceptional, firstForm, north,
   northShift, northTargets, origin, south, southShift, southTargets,
@@ -105,7 +106,8 @@ export async function acceptance() {
     const verified=await fetch(root+"/campaigns/pilot/release/first/verify",{headers:headers(reviewer)});
     assert.equal((await verified.json() as {result:{verified:boolean}}).result.verified,true);
     assert.deepEqual(verifyBook(store.read().state),[]);
-    return {总对象:3,采集失败无部分入库:true,重试回执一致:true,范围外须独立复核:true,合计平方米:1600,发布可复核:true};
+    const handover=await handoverAcceptance();
+    return {总对象:3,采集失败无部分入库:true,重试回执一致:true,范围外须独立复核:true,合计平方米:1600,发布可复核:true,...handover};
   } finally {
     await new Promise<void>(resolve=>listener.close(()=>resolve()));
     store.close();

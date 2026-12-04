@@ -10,6 +10,8 @@ import type { Publications } from "../release/publication.js";
 
 import type { Incidents } from "../field/incidents.js";
 import type { Intakes } from "../frame/import_receipts.js";
+import type { Handovers } from "../frame/handover.js";
+import type { Selections } from "../review/selection.js";
 
 export interface Book {
   incidents: Incidents;
@@ -20,12 +22,15 @@ export interface Book {
   records: Returns;
   review: Review;
   publications: Publications;
+  handovers: Handovers;
+  selections: Selections;
 }
 const empty = (): Book => ({
   incidents:{items:{}},intakes:{},
   directory:{campaigns:{}},roster:{shifts:{},assignments:{},packets:{},batches:{}},
   forms:{versions:{}},records:{entries:{},deliveries:{}},
   review:{decisions:{}},publications:{closures:{},releases:{}},
+  handovers:{items:{}},selections:{items:{}},
 });
 export interface Change {
   actor: Actor;

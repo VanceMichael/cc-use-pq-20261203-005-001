@@ -11,7 +11,7 @@ import { intakeList } from "../frame/import_receipts.js";
 import { getCampaign } from "../frame/directory.js";
 import { attendance, monitoring } from "../operations/monitor.js";
 import { runCommand } from "../service/commands.js";
-import { districtStatus, eventView, formView, releaseView, returnDetail, reviewQueue, targetHistory, taskQueue } from "../service/queries.js";
+import { districtStatus, eventView, formView, handoverQuery, releaseView, returnDetail, reviewQueue, targetHistory, taskQueue } from "../service/queries.js";
 
 const roleNames=["coordinator","enumerator","reviewer","publisher"] as const;
 const maximumBody=512*1024;
@@ -142,6 +142,10 @@ async function handle(request:IncomingMessage,response:ServerResponse,store:Book
   }
   if (kind==="assignment-batches" && id && !tail) {
     respond(response,200,batchHistory(store,actor,campaign,code(id)));
+    return;
+  }
+  if ((kind==="handovers" || kind==="handover" || kind==="ownership") && id && !tail) {
+    respond(response,200,handoverQuery(store,actor,campaign,id));
     return;
   }
   if (kind==="review-report" && id && !tail) {

@@ -2,13 +2,18 @@ import { code, inDistrict, list, mark, need, number, object, permission, present
 import type { Actor } from "../core/values.js";
 import { getCampaign, openCampaign, sealFrame } from "../frame/directory.js";
 import { intake } from "../frame/import_receipts.js";
+import {
+  acceptHandover, cancelHandover, handoverAt, handedHandoverFor,
+  openHandover, pendingHandoversForDistrict, rejectHandover,
+} from "../frame/handover.js";
 import { openIncident, claimIncident, addIncidentNote, resolveIncident, openForDistrict } from "../field/incidents.js";
 import type { Campaign } from "../frame/directory.js";
 import { applyBatch } from "../field/batches.js";
-import { assign, assignmentAt, createShift, issuePacket, shiftAt, withdraw } from "../field/roster.js";
+import { assign, assignmentAt, createShift, issuePacket, shiftAt, transferAssignments, withdraw } from "../field/roster.js";
 import { ingest, returnAt, targetReturns } from "../field/returns.js";
 import { effectiveForm, publishForm } from "../forms/schema.js";
 import { decide, discardPending } from "../review/decisions.js";
+import { selectCoverage } from "../review/selection.js";
 import { incidentClosureEvidence } from "../operations/monitor.js";
 import { closeDistrict, ensureWritable, publish } from "../release/publication.js";
 import type { ActionResult, Book, Change } from "../store/book.js";
@@ -73,7 +78,7 @@ const commands: Record<string,Handler> = {
     const campaign=scoped(c);
     const shift=shiftAt(c.state.roster,c.data.shift,campaign);
     ensureWritable(c.state.publications,campaign,shift.district);
-    const task=assign(c.state.roster,campaign,c.data,c.actor,mark(c.actor,c.at));
+    const task=assign(c.state.roster,campaign,c.state.handovers,c.data,c.actor,mark(c.actor,c.at));
     return action(campaign.id,task.district,task.target,task);
   },
   "assignment.batch"(c) {
@@ -109,7 +114,7 @@ const commands: Record<string,Handler> = {
     const campaign=scoped(c);
     const packet=present(c.state.roster.packets[code(c.data.packet)],"登记包");
     ensureWritable(c.state.publications,campaign,packet.district);
-    const received=ingest(c.state.records,c.state.roster,c.state.forms,campaign,c.data,c.actor,mark(c.actor,c.at));
+    const received=ingest(c.state.records,c.state.roster,c.state.forms,c.state.handovers,campaign,c.data,c.actor,mark(c.actor,c.at));
     const items=received.returns.map(id=> {
       const row=present(c.state.records.entries[id],"回执");
       return {id,hash:row.hash,target:row.target};
@@ -134,7 +139,7 @@ const commands: Record<string,Handler> = {
   },
   "incident.open"(c) {
     const campaign=scoped(c);
-    const issue=openIncident(c.state.incidents,c.state.roster,campaign,c.data,c.actor,mark(c.actor,c.at));
+    const issue=openIncident(c.state.incidents,c.state.roster,c.state.handovers,campaign,c.data,c.actor,mark(c.actor,c.at));
     ensureWritable(c.state.publications,campaign,issue.district);
     return action(campaign.id,issue.district,issue.id,issue);
   },
@@ -162,16 +167,103 @@ const commands: Record<string,Handler> = {
     const district=code(c.data.district);
     inDistrict(c.actor,district);
     need(!openForDistrict(c.state.incidents,campaign.id,district).length,"OPEN_INCIDENT","区域仍有待处理现场异常");
+    const pendingHandovers=pendingHandoversForDistrict(c.state.handovers,campaign.id,district);
+    need(!pendingHandovers.length,"HANDOVER_PENDING",
+      "该区域尚有未办结的归属更正交接："+pendingHandovers.map(item=>item.id).join("、"));
     const closure=closeDistrict(c.state.publications,campaign,c.state.records,c.state.review,c.data,c.actor,mark(c.actor,c.at),
-      incidentClosureEvidence(c.state,campaign,district));
+      incidentClosureEvidence(c.state,campaign,district),c.state.handovers,c.state.selections);
     return action(campaign.id,closure.district,closure.id,{id:closure.id,hash:closure.hash,totals:closure.totals});
   },
   "release.publish"(c) {
     const campaign=scoped(c);
-    const result=publish(c.state.publications,campaign,c.data,c.actor,mark(c.actor,c.at));
+    const result=publish(c.state.publications,c.state.handovers,campaign,c.data,c.actor,mark(c.actor,c.at));
     return action(campaign.id,"",result.id,result);
   },
+  "handover.open"(c) {
+    const campaign=scoped(c);
+    const handover=openHandover(c.state.handovers,c.state.publications,campaign,c.data,c.actor,mark(c.actor,c.at));
+    return action(campaign.id,handover.fromDistrict,handover.id,handover);
+  },
+  "handover.accept"(c) {
+    const campaign=scoped(c);
+    const existing=handoverAt(c.state.handovers,campaign,c.data.id ?? c.data.handover ?? c.data.handoverId);
+    permission(c.actor,"coordinator");
+    inDistrict(c.actor,existing.toDistrict);
+    need(existing.status==="proposed","HANDOVER_STATE","交接单不在待接管确认状态");
+    ensureWritable(c.state.publications,campaign,existing.fromDistrict);
+    ensureWritable(c.state.publications,campaign,existing.toDistrict);
+    const handover=acceptHandover(c.state.handovers,campaign,c.data,c.actor,mark(c.actor,c.at));
+    transferAssignments(c.state.roster,handover,mark(c.actor,c.at));
+    return action(campaign.id,handover.toDistrict,handover.id,handover);
+  },
+  "handover.reject"(c) {
+    const campaign=scoped(c);
+    const handover=rejectHandover(c.state.handovers,campaign,c.data,c.actor,mark(c.actor,c.at));
+    return action(campaign.id,handover.toDistrict,handover.id,handover);
+  },
+  "handover.cancel"(c) {
+    const campaign=scoped(c);
+    const handover=cancelHandover(c.state.handovers,campaign,c.data,c.actor,mark(c.actor,c.at));
+    return action(campaign.id,handover.fromDistrict,handover.id,handover);
+  },
+  "handover.select"(c) {
+    const campaign=scoped(c);
+    let targetId: string;
+    let handover;
+    const targetInput = c.data.target ?? c.data.targetId;
+    if (targetInput !== undefined) {
+      targetId=code(targetInput,"对象号码");
+      handover=handedHandoverFor(c.state.handovers,campaign.id,targetId);
+    } else {
+      // 兼容以交接单为入口的沿用确认：对象号由交接单确定。
+      handover=handoverAt(c.state.handovers,campaign,c.data.handover ?? c.data.handoverId);
+      need(handover.status==="handed","HANDOVER_STATE","交接尚未成立，不能选定生效来源");
+      targetId=handover.target;
+    }
+    const ho=present(handover,"已由双方办结的归属更正交接");
+    ensureWritable(c.state.publications,campaign,ho.toDistrict);
+    const data={...c.data,target:targetId};
+    const selection=selectCoverage(c.state.selections,c.state.review,c.state.records,c.state.handovers,
+      campaign,data,c.actor,mark(c.actor,c.at));
+    return action(campaign.id,ho.toDistrict,selection.target,selection);
+  },
 };
+
+// 同一办理的别名，兼容按“归属更正/交接/选定”不同叫法发起的本机调用。
+const commandAliases: Record<string, string> = {
+  "ownership.correct": "handover.open",
+  "ownership.transfer": "handover.open",
+  "ownership.handover": "handover.open",
+  "handover.create": "handover.open",
+  "handover.request": "handover.open",
+  "handover.start": "handover.open",
+  "district.transfer": "handover.open",
+  "transfer.open": "handover.open",
+  "transfer.create": "handover.open",
+  "handover.confirm": "handover.accept",
+  "handover.complete": "handover.accept",
+  "handover.receive": "handover.accept",
+  "ownership.confirm": "handover.accept",
+  "ownership.accept": "handover.accept",
+  "transfer.accept": "handover.accept",
+  "handover.decline": "handover.reject",
+  "transfer.reject": "handover.reject",
+  "handover.withdraw": "handover.cancel",
+  "handover.cancel": "handover.cancel",
+  "transfer.cancel": "handover.cancel",
+  "handover.choose": "handover.select",
+  "handover.pick": "handover.select",
+  "handover.adopt": "handover.select",
+  "coverage.select": "handover.select",
+  "coverage.choose": "handover.select",
+  "review.select": "handover.select",
+  "review.choose": "handover.select",
+  "return.select": "handover.select",
+  "ownership.select": "handover.select",
+};
+for (const [alias, canonical] of Object.entries(commandAliases)) {
+  commands[alias] = present(commands[canonical], "办理操作");
+}
 export function runCommand(store:BookStore,actor:Actor,input:unknown) {
   const request=object(input,"请求");
   need(typeof request.command==="string" && Object.hasOwn(commands,request.command),

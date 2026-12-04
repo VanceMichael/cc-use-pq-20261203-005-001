@@ -1,11 +1,15 @@
 import { boundedSum, code, digest, inDistrict, need, object, permission, present, string } from "../core/values.js";
 import type { Actor, Mark } from "../core/values.js";
-import { districtTargets, frameReady, kinds, sectors } from "../frame/directory.js";
+import { currentDistrictTargets, handedHandoverFor } from "../frame/handover.js";
+import type { Handovers } from "../frame/handover.js";
+import { frameReady, kinds, sectors } from "../frame/directory.js";
 import type { Campaign, Kind, Sector, Target } from "../frame/directory.js";
 import { targetReturns } from "../field/returns.js";
-import type { Outcome, Returns } from "../field/returns.js";
+import type { Outcome, Returns, FieldReturn } from "../field/returns.js";
 import { approved } from "../review/decisions.js";
 import type { Review } from "../review/decisions.js";
+import { latestSelectionFor } from "../review/selection.js";
+import type { Selections } from "../review/selection.js";
 import type { Answers } from "../forms/schema.js";
 
 export interface Coverage {
@@ -19,6 +23,12 @@ export interface Coverage {
   reviewHash: string;
   schema: string;
   answers: Answers;
+  /** 生效回执的实际授权区域；跨区沿用时与封存区不同。 */
+  sourceDistrict?: string;
+  /** 对应的归属更正交接。 */
+  handover?: string;
+  /** 审核员选定记录（存在跨区候选时）。 */
+  selection?: string;
 }
 export interface GroupTotal {
   count: number;
@@ -57,30 +67,68 @@ export interface Publications {
   releases: Record<string, Release>;
 }
 
-function resultFor(target: Target, campaign: Campaign, records: Returns, review: Review): Coverage | undefined {
+function coverageFrom(
+  target: Target, result: FieldReturn, review: Review,
+  extra: { handover?: string; selection?: string },
+): Coverage {
+  const decision = approved(review, result);
+  return {
+    target: target.id, kind: target.kind, sector: target.sector, outcome: result.outcome,
+    submission: result.id, decision: decision.id, returnHash: result.hash, reviewHash: decision.hash,
+    schema: result.schema, answers: { ...result.answers },
+    sourceDistrict: result.district, handover: extra.handover ?? result.handover, selection: extra.selection,
+  };
+}
+
+/**
+ * 解析对象在当前归属区封存中的唯一生效回执：
+ * 1. 审核员已选定来源时以选定记录为准（可选中跨区旧访，即接管区确认沿用）；
+ * 2. 交接成立但尚未选定时，只自动采纳接管区本阶段的接受回执，
+ *    原区切换前的旧访必须经选定才能沿用；
+ * 3. 无交接时维持“至多一条接受回执”的原不变量。
+ */
+function resolveCoverage(
+  target: Target, campaign: Campaign, records: Returns, reviews: Review,
+  handovers: Handovers, selections: Selections,
+): Coverage | undefined {
+  const handover = handedHandoverFor(handovers, campaign.id, target.id);
+  const selection = latestSelectionFor(selections, campaign.id, target.id);
+  if (selection) {
+    const result = present(records.entries[selection.submission], "选定的现场回执");
+    need(result.campaign === campaign.id && result.target === target.id,
+      "SELECTION_SCOPE", "选定回执与封存对象不符");
+    need(result.hash === selection.submissionHash && result.status === "accepted",
+      "SELECTION_LINK", "选定来源的摘要或状态已失效");
+    return coverageFrom(target, result, reviews, { handover: selection.handover, selection: selection.id });
+  }
+  if (handover) {
+    const current = targetReturns(records, campaign.id, target.id)
+      .filter(item => item.status === "accepted" && item.district === handover.toDistrict);
+    need(current.length <= 1, "COVERAGE_CONFLICT",
+      "接管区存在多条有效登记，请审核员选定唯一生效来源：" + target.id);
+    const [result] = current;
+    return result ? coverageFrom(target, result, reviews, { handover: handover.id }) : undefined;
+  }
   const results = targetReturns(records, campaign.id, target.id).filter(item => item.status === "accepted");
   need(results.length <= 1, "COVERAGE_CONFLICT", "对象存在多条有效登记：" + target.id);
   const [result] = results;
-  if (!result) {
-    return undefined;
-  }
-  const decision = approved(review, result);
-  return {target:target.id,kind:target.kind,sector:target.sector,outcome:result.outcome,
-    submission:result.id,decision:decision.id,returnHash:result.hash,reviewHash:decision.hash,
-    schema:result.schema,answers:{...result.answers}};
+  return result ? coverageFrom(target, result, reviews, {}) : undefined;
 }
-export function coverageFor(campaign: Campaign, district: string, records: Returns, reviews: Review) {
+export function coverageFor(
+  campaign: Campaign, district: string, records: Returns, reviews: Review,
+  handovers: Handovers = { items: {} }, selections: Selections = { items: {} },
+) {
   const rows: Coverage[] = [];
   const missing: string[] = [];
-  for (const target of districtTargets(campaign,district)) {
-    const result = resultFor(target,campaign,records,reviews);
+  for (const target of currentDistrictTargets(handovers, campaign, district)) {
+    const result = resolveCoverage(target, campaign, records, reviews, handovers, selections);
     if (result) {
       rows.push(result);
     } else {
       missing.push(target.id);
     }
   }
-  return {rows,missing};
+  return { rows, missing };
 }
 export function totals(rows: Coverage[]): GroupTotal {
   const sums: Answers = {};
@@ -112,6 +160,7 @@ export function ensureWritable(publications: Publications,campaign: Campaign,dis
 export function closeDistrict(
   publications: Publications,campaign: Campaign,records: Returns,reviews: Review,
   raw:unknown,actor:Actor,stamp:Mark,incidents:Closure["incidents"],
+  handovers: Handovers = { items: {} }, selections: Selections = { items: {} },
 ): Closure {
   permission(actor,"coordinator");
   const input=object(raw,"分区封存");
@@ -122,7 +171,7 @@ export function closeDistrict(
   need(!publications.closures[id],"CLOSURE_EXISTS","封存编号已使用");
   need(stamp.when>=campaign.closes,"CLOSE_EARLY","须等现场登记期结束后封存");
   const frame=frameReady(campaign);
-  const current=coverageFor(campaign,district,records,reviews);
+  const current=coverageFor(campaign,district,records,reviews,handovers,selections);
   need(!current.missing.length,"COVERAGE_OPEN","仍有未核准对象："+current.missing.slice(0,12).join("、"));
   const terms={id,campaign:campaign.id,district,frame,stamp,
     coverage:current.rows,incidents,totals:totals(current.rows)};
@@ -131,28 +180,28 @@ export function closeDistrict(
   return closure;
 }
 
-function closures(publications: Publications,campaign: Campaign,actor:Actor): Closure[] {
+function closures(publications: Publications, handovers: Handovers, campaign: Campaign, actor:Actor): Closure[] {
   const frame=frameReady(campaign);
   return Object.keys(campaign.districts).sort().map(district=>{
     inDistrict(actor,district);
     const item=present(closureFor(publications,campaign.id,district),"区域封存："+district);
     const {hash,...terms}=item;
     need(frame===item.frame && digest(terms)===hash,"CLOSURE_HASH","封存凭据与当前名录不匹配");
-    const targetIds=districtTargets(campaign,district).map(item=>item.id);
+    const targetIds=currentDistrictTargets(handovers,campaign,district).map(item=>item.id);
     need(targetIds.join(",")===item.coverage.map(row=>row.target).join(","),
-      "CLOSURE_SCOPE","区域封存对象与名录不匹配");
+      "CLOSURE_SCOPE","区域封存对象与当前归属名录不匹配");
     return item;
   });
 }
 export function publish(
-  publications:Publications,campaign:Campaign,raw:unknown,actor:Actor,stamp:Mark,
+  publications:Publications,handovers:Handovers,campaign:Campaign,raw:unknown,actor:Actor,stamp:Mark,
 ): Release {
   permission(actor,"publisher");
   const input=object(raw,"发布");
   const id=code(input.id,"发布编号");
   need(!publications.releases[id],"RELEASE_EXISTS","发布编号已使用");
   need(!Object.values(publications.releases).some(x=>x.campaign===campaign.id),"CAMPAIGN_PUBLISHED","批次已发布");
-  const accepted=closures(publications,campaign,actor);
+  const accepted=closures(publications,handovers,campaign,actor);
   const all=accepted.flatMap(item=>item.coverage);
   const terms={
     id,campaign:campaign.id,frame:frameReady(campaign),label:string(input.label,"发布名称"),stamp,

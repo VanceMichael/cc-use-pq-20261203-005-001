@@ -2,6 +2,8 @@ import { code, digest, enumeration, inDistrict, list, need, object, permission, 
 import type { Actor, Mark } from "../core/values.js";
 import { targetAt } from "../frame/directory.js";
 import type { Campaign } from "../frame/directory.js";
+import { currentOwnership } from "../frame/handover.js";
+import type { Handovers } from "../frame/handover.js";
 import { assignmentAt, liveAssignment } from "./roster.js";
 import type { Roster } from "./roster.js";
 
@@ -24,6 +26,8 @@ export interface Incident {
   district: string;
   target: string;
   assignment: string;
+  /** 若异常针对跨区交接对象，记录交接单以便追溯。 */
+  handover?: string;
   kind: Category;
   opened: Note;
   status: State;
@@ -46,14 +50,15 @@ function incidentAt(book:Incidents,campaign:Campaign,id:unknown):Incident {
   return found;
 }
 export function openIncident(
-  book:Incidents,roster:Roster,campaign:Campaign,raw:unknown,actor:Actor,stamp:Mark,
+  book:Incidents,roster:Roster,handovers:Handovers,campaign:Campaign,raw:unknown,actor:Actor,stamp:Mark,
 ):Incident {
   permission(actor,"enumerator","coordinator");
   const input=object(raw,"现场异常");
   const id=code(input.id,"异常编号");
   need(!book.items[id],"INCIDENT_EXISTS","异常编号已使用");
   const target=targetAt(campaign,input.target);
-  inDistrict(actor,target.district);
+  const ownership=currentOwnership(handovers,campaign,target.id);
+  inDistrict(actor,ownership.district);
   const task=present(liveAssignment(roster,campaign.id,target.id),"对象现场派工");
   if(actor.role==="enumerator") {
     need(task.worker===actor.id,"ASSIGN_OWNER","非当前派工登记员",403);
@@ -62,8 +67,8 @@ export function openIncident(
   need(!Object.values(book.items).some(x=>x.campaign===campaign.id && x.target===target.id &&
     x.kind===category && x.status!=="resolved"),"INCIDENT_ACTIVE","该对象已有同类未处理问题");
   const initial=note(input,stamp);
-  const issue:Incident={id,campaign:campaign.id,district:target.district,target:target.id,
-    assignment:task.id,kind:category,opened:initial,status:"open",comments:[],referrals:[]};
+  const issue:Incident={id,campaign:campaign.id,district:ownership.district,target:target.id,
+    assignment:task.id,handover:ownership.handover?.id,kind:category,opened:initial,status:"open",comments:[],referrals:[]};
   book.items[id]=issue;
   return issue;
 }
